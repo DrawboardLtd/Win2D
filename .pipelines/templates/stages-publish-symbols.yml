@@ -1,0 +1,97 @@
+# =============================================================================
+# VENDORED. Copied from DrawboardLtd/drawboard-windows-monorepo, Pdf/pipelines/templates/stages-publish-symbols.yml at
+# commit a38a7b16cd25a9988975149e21067bce7c15e62c (develop, 2026-11-20, [sc-109252]), beside the step it runs. The
+# step's header says why it's a copy and how to follow upstream changes (SC-116316). The only differences from that
+# commit are this header and the list of who uses it below; the stage itself is unchanged. Upstream changes since:
+#   git log a38a7b16cd..origin/develop -- Pdf/pipelines/templates/stages-publish-symbols.yml
+# =============================================================================
+# stages-publish-symbols.yml
+#
+# Stage template: a stage of its own, after a deploy, that puts the build's PDBs in the private winappdiagnostics/pdb
+# container (steps-publish-symbols.yml says how). Here it's used once, as the Symbols stage of
+# .pipelines/Drawboard-Package.yml, after the Package stage's push to the Drawboard.Win2D feed (or the FetchPackage
+# stage, for a symbols-only run), with channel win2d. In the monorepo it runs after each app pipeline's deploy.
+#
+# WHY A STAGE OF ITS OWN. The step signs in through the winappdiagnostics-pdb service connection, which is not open to
+# every pipeline, and ADO authorizes a stage's resources before the stage starts: a stage that uses a connection its
+# pipeline has not been permitted waits on a Permit prompt, every job in it. Inside a deploy job that held up the
+# upload, build-info.json and the index until someone clicked Permit, and a denied or abandoned prompt meant no deploy.
+# Here only this stage waits; the deploy has already finished, and nothing depends on this stage (Notify_Complete and
+# Notify_RC do not), so neither a pending Permit nor a symbol failure can hold up or fail a deploy. A run whose
+# symbols stage is still waiting stays in progress until the Permit or the stage's timeout; its deploy and
+# notifications are done by then.
+#
+# WHAT IT NEEDS. Only the artifact's .appxsym (loose or inside a .zip, .msixupload or .appxupload; the download takes
+# just those), the channel and deployTarget. It checks nothing out. The channel comes from the stage before it:
+# empty for Deploy_Msix and the Projects nightly, where the step takes it from deployTarget (qa selfhosting, feature
+# nightly), and for an RC the channel its deploy named, the rcInfo step's output rcChannel (rc or review).
+#
+# It runs only when the deploy before it did (the caller's condition, on the deploy's result), and a job condition can
+# narrow that further to one job of the stage before (PublishRc, beside ReleaseToQA in Projects' Release stage).
+# =============================================================================
+
+parameters:
+  - name: stageName
+    type: string
+  - name: displayName
+    type: string
+    default: Publish Symbols
+  # The stages this one waits on: the deploy, plus any stage its variables read (Build, for deployTarget).
+  - name: dependsOn
+    type: object
+  # The stage's runtime condition. Name the deploy's result in it: a custom condition replaces "all succeeded".
+  - name: condition
+    type: string
+  # The job's runtime condition, which can read stageDependencies (one job's result in the stage before).
+  - name: jobCondition
+    type: string
+    default: succeeded()
+  # deployTarget as the step reads it: a literal (rc) or a runtime expression, $[ stageDependencies... ].
+  - name: deployTarget
+    type: string
+  # The channel, or empty to take it from deployTarget; a literal or a runtime expression.
+  - name: channel
+    type: string
+    default: ''
+  # The pipeline artifact to download; empty for every artifact of the run.
+  - name: artifact
+    type: string
+    default: ''
+  # The folders under $(Pipeline.Workspace) the artifact lands in (steps-publish-symbols.yml's artifactPattern).
+  - name: artifactPattern
+    type: string
+    default: 'Drawboard*'
+
+stages:
+  - stage: ${{ parameters.stageName }}
+    displayName: ${{ parameters.displayName }}
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: ${{ parameters.condition }}
+    jobs:
+      - job: publish_symbols
+        displayName: Publish symbols to pdb
+        condition: ${{ parameters.jobCondition }}
+        timeoutInMinutes: 45
+        pool:
+          vmImage: $(agentVmImage)   # shared agent image (vars-agent.yml, via the entry pipeline's variables)
+        variables:
+          deployTarget: ${{ parameters.deployTarget }}
+          symbolChannel: ${{ parameters.channel }}
+        steps:
+          - checkout: none
+
+          # Only what the step reads: the bundles and packages stay behind.
+          - download: current
+            displayName: Download the build's symbols (current run)
+            ${{ if ne(parameters.artifact, '') }}:
+              artifact: ${{ parameters.artifact }}
+            patterns: |
+              **/*.appxsym
+              **/*.zip
+              **/*.msixupload
+              **/*.appxupload
+
+          - template: steps-publish-symbols.yml
+            parameters:
+              channel: '$(symbolChannel)'
+              artifactPattern: ${{ parameters.artifactPattern }}

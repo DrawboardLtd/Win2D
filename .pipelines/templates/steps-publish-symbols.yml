@@ -1,0 +1,559 @@
+# =============================================================================
+# VENDORED. Copied from DrawboardLtd/drawboard-windows-monorepo, Pdf/pipelines/templates/steps-publish-symbols.yml at
+# commit a38a7b16cd25a9988975149e21067bce7c15e62c (develop, 2026-11-20, "FIX: Symbols are published by a stage of
+# their own after each deploy ... [sc-109252]"). It's a copy so that this repository needs nothing from the monorepo to
+# build or publish, and Win2D's PDBs are keyed, tagged and kept exactly as the apps' own were at that commit.
+#
+# Differences from that commit, all deliberate (SC-116316):
+#   * Channel win2d: known, ranked above rc, and kept for good like rc, so it never gets lastbuild metadata
+#     ($ranks, $channels, $keptForGood and the two checks that named rc alone, and the comments about them).
+#   * This header.
+# Everything else is as it was there, the comments below included. The paths they name (Pdf/pipelines/README.md,
+# NightlyIndex/Tests/Test-PublishSymbols.ps1, the apps' pipelines) are the monorepo's.
+#
+# The monorepo's own copy does not know win2d. It leaves a blob whose channel it does not know as it is (no raise, no
+# lastbuild), so an app build never re-tags a Win2D PDB or restarts its retention, and the monorepo needs no change.
+#
+# To see what has changed upstream since, in a monorepo clone:
+#   git log a38a7b16cd..origin/develop -- Pdf/pipelines/templates/steps-publish-symbols.yml
+# Take a change across on purpose, and move the commit above when you do.
+# =============================================================================
+# steps-publish-symbols.yml
+#
+# Step template: after a build is published, put its PDBs in the private `pdb` container of the `winappdiagnostics`
+# storage account, in symbol-server layout, so a crash dump from that build can be desymbolicated (the tray's symbol
+# proxy and the desymbolication job read them; epic 109118, cards 9c, 9e, 9f).
+#
+# Used only by stages-publish-symbols.yml, the stage of its own each pipeline runs after its deploy: after PDF's
+# Deploy_Msix (per-branch nightlies and the develop selfhosting build) and Deploy_RC (stages-release.yml), the Drawboard
+# Projects nightly's Deploy (Bullclip/azure-pipelines-nightly.yml) and its package pipeline's Release stage, for
+# PublishRc (Bullclip/azure-pipelines-package.yml). Never inside a deploy job: the stage that uses the service connection
+# below waits for its Permit, and nothing a deploy does may wait for that. Not after Deploy_Prod, and not for a Store
+# build without Release-QA: those have no .appxsym in the artifact.
+#
+# WHAT IT UPLOADS. Every .pdb inside every .appxsym in the downloaded artifact (the folders under
+# $(Pipeline.Workspace) that artifactPattern matches): .appxsym files lying in it (a sideload folder keeps them beside
+# the bundle) and .appxsym entries inside its .zip, .msixupload and .appxupload files (Projects' Enterprise artifact
+# zips them as Symbols_for_*.zip; a Store build's .msixupload holds one). An .appxsym of the same name and size as one already found is that one,
+# read once; a Store build's .msixupload and its _Test folder can hold different .appxsym under one name. Each PDB goes to
+#   <pdb>/<GUID><age>/<pdb>     all lower-case, e.g. db.app.pdb/3f2504e04f8911d39a0c0305e82c33011/db.app.pdb
+# GUID and age are read from the PDB itself (an MSF 7.00 file: the GUID from the PDB info stream, written as 32 hex
+# digits with its first three fields little-endian, as symstore writes it; the age from the DBI stream, which is the
+# one a binary's CodeView record names, falling back to the info stream's), so no SDK tool is needed. A portable PDB
+# (a managed one from a Debug build) is skipped, as no native dump needs it. Blob names are lower-case because blob
+# names are case-sensitive and the tray's symbol proxy lower-cases every request.
+#
+# TAGS AND RETENTION. A new blob gets the blob index tag channel=<nightly|selfhosting|rc|review|win2d>, the build's
+# own channel as its build-info.json has it (win2d for this repository's package builds, which name it). The
+# container's lifecycle rules delete by that tag: nightly after 60 days, review after 45, selfhosting after 30; rc and
+# win2d are kept. A PDB already there (a re-run, or a PDB two builds share, such as a third-party library's) is never
+# uploaded again, and its tag is only ever RAISED, ranked by how long it is kept:
+#   win2d > rc > nightly > review > selfhosting
+# So a selfhosting build never shortens an RC's symbols, and a Win2D build claims a Microsoft.Graphics.Canvas.pdb an
+# app build stored first (an app's .appxsym may hold it), so it is kept for good. The raise is conditional on the tag still being what was read
+# (x-ms-if-tags), so two builds raising at once cannot leave a lower one; a lost race reads again. A blob with no
+# channel tag, or one this step does not know, is kept forever by every rule and is left as it is. Other tags are kept.
+# A blob kept or raised to anything but rc or win2d also has its retention restarted: Set Blob Metadata lastbuild=<build id>,
+# conditional on the channel as the raise is, moves its Last-Modified (Set Blob Tags does not), and the lifecycle rules
+# count days since modification, not creation. So a PDB a newer build still uses (a third-party library's, the same in
+# every build) is kept as long as that build's own channel keeps it, counted from that build.
+#
+# CREDENTIAL. The ARM service connection winappdiagnostics-pdb (workload identity federation, no secret), by its id.
+# Its identity needs, on the pdb container only, blob read, write and add and blob index tag read and write (a custom
+# role without delete; Storage Blob Data Owner works too, Contributor cannot touch tags), and Reader on the account
+# (Pdf/pipelines/README.md, one-time setup item 7). Every storage call is `--auth-mode login` or `az rest --resource
+# https://storage.azure.com`: no account key, SAS or token is fetched, stored or printed, the identity is not put in
+# the environment (addSpnToEnvironment false), and nothing runs with --debug. "Grant access permission to all
+# pipelines" is off on the connection, so each pipeline's first symbols stage waits for a Permit, unless the pipeline
+# was given it in advance; the deploy before it has already finished.
+#
+# NEVER FAILS THE DEPLOY. It runs in a stage of its own after the deploy, which nothing depends on, and by then the
+# build is published and installable. A PDB that cannot be read or uploaded is a warning and the step ends
+# SucceededWithIssues; the rest carry on. A failed sign-in or a misconfiguration fails the task, and continueOnError
+# turns that into SucceededWithIssues too. A re-run of the stage uploads only what is missing.
+#
+# The script is inline because the symbols job checks nothing out (it needs only the artifact). All its input comes through env,
+# never inline macros. NightlyIndex/Tests/Test-PublishSymbols.ps1 runs this exact script, read from this file, against
+# a fake az: keep it one `inlineScript: |` block. Kept to ASCII and Windows PowerShell 5.1, which AzureCLI@2 runs a
+# 'ps' script in.
+#
+# Reads the job variable deployTarget ('feature', 'qa' or 'rc' runs the step).
+# =============================================================================
+
+parameters:
+  # ARM service connection winappdiagnostics-pdb, by its id (as azure-pipelines-nightly-index.yml names its own).
+  - name: azureSubscription
+    type: string
+    default: 'b3eb6acb-58f3-43c7-8e60-c394b62b9ab1'
+  - name: account
+    type: string
+    default: 'winappdiagnostics'
+  - name: container
+    type: string
+    default: 'pdb'
+  # nightly, selfhosting, rc, review or win2d. Empty: selfhosting for deployTarget 'qa', nightly for 'feature'. An RC's
+  # symbols stage passes the channel its deploy named (the rcInfo step's output rcChannel); this repository's
+  # .pipelines/Drawboard-Package.yml passes win2d.
+  - name: channel
+    type: string
+    default: ''
+  # The folders under $(Pipeline.Workspace) the artifact was downloaded into: Drawboard* for the PDF artifact and the
+  # Projects nightly's, Enterprise for the Projects RC's.
+  - name: artifactPattern
+    type: string
+    default: 'Drawboard*'
+
+steps:
+  - task: AzureCLI@2
+    displayName: Publish symbols to ${{ parameters.container }}
+    condition: and(succeeded(), in(variables['deployTarget'], 'feature', 'qa', 'rc'))
+    continueOnError: true
+    timeoutInMinutes: 30
+    env:
+      SYM_ACCOUNT: ${{ parameters.account }}
+      SYM_CONTAINER: ${{ parameters.container }}
+      SYM_CHANNEL: ${{ parameters.channel }}
+      SYM_DEPLOY_TARGET: $(deployTarget)
+      SYM_ROOT: $(Pipeline.Workspace)
+      SYM_PATTERN: ${{ parameters.artifactPattern }}
+      SYM_WORK: $(Agent.TempDirectory)/publish-symbols
+      SYM_BUILD_ID: $(Build.BuildId)
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscription }}
+      scriptType: ps
+      scriptLocation: inlineScript
+      addSpnToEnvironment: false
+      useGlobalConfig: false
+      failOnStandardError: false
+      powerShellErrorActionPreference: stop
+      powerShellIgnoreLASTEXITCODE: false
+      workingDirectory: $(Agent.TempDirectory)
+      inlineScript: |
+        # A variable that is not defined reaches the step as its own macro text: that is unset too.
+        function Get-Setting([string]$name)
+        {
+          $value = [Environment]::GetEnvironmentVariable($name)
+          if ($value -and $value -notmatch '^\$\(') { $value.Trim() } else { '' }
+        }
+
+        $account = Get-Setting 'SYM_ACCOUNT'
+        $container = Get-Setting 'SYM_CONTAINER'
+        $root = Get-Setting 'SYM_ROOT'
+        $pattern = Get-Setting 'SYM_PATTERN'
+        $work = Get-Setting 'SYM_WORK'
+        $lastBuild = Get-Setting 'SYM_BUILD_ID'
+        foreach ($required in 'SYM_ACCOUNT', 'SYM_CONTAINER', 'SYM_ROOT', 'SYM_PATTERN', 'SYM_WORK', 'SYM_BUILD_ID')
+        {
+          if (-not (Get-Setting $required)) { throw "$required is empty." }
+        }
+        if ($lastBuild -notmatch '^[0-9]{1,18}$') { throw "'$lastBuild' is not a build id." }
+        if ($account -cnotmatch '^[a-z0-9]{3,24}$') { throw "'$account' is not a storage account name." }
+        if ($container -cnotmatch '^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$') { throw "'$container' is not a container name." }
+        if ($pattern -match '[\\/:]' -or $pattern -match '^\.+$') { throw "'$pattern' is not a folder name pattern." }
+
+        # The channel the job names, else the one its deploy target means. An RC job and Win2D's always name their own.
+        # rc and win2d are kept for good; win2d is ranked above all, so a Win2D build claims a PDB an app build stored.
+        $ranks = @{ 'selfhosting' = 1; 'review' = 2; 'nightly' = 3; 'rc' = 4; 'win2d' = 5 }
+        $channels = @('selfhosting', 'review', 'nightly', 'rc', 'win2d')
+        $keptForGood = @('rc', 'win2d')
+        $channel = Get-Setting 'SYM_CHANNEL'
+        if (-not $channel)
+        {
+          $channel = switch -CaseSensitive ($env:SYM_DEPLOY_TARGET) { 'qa' { 'selfhosting' } 'feature' { 'nightly' } default { '' } }
+          if (-not $channel) { throw "No channel for deployTarget '$($env:SYM_DEPLOY_TARGET)'; an RC job must pass its own." }
+        }
+        if ($channels -cnotcontains $channel) { throw "Channel '$channel' is not nightly, selfhosting, rc, review or win2d." }
+
+        $state = @{ Uploaded = 0; Kept = 0; Raised = 0; Portable = 0; Failed = 0 }
+        function Write-LogWarning([string]$message)
+        {
+          Write-Host "##vso[task.logissue type=warning]$message"
+        }
+        function Add-Failure([string]$message)
+        {
+          $state.Failed++
+          Write-LogWarning $message
+        }
+
+        # Runs az and hands back its exit code, output and error text (Error whole, for matching; Text shortened, for the
+        # log), without throwing; the preference is relaxed in here only, as Windows PowerShell 5.1 would otherwise stop at
+        # the first line az writes to stderr.
+        function Invoke-Az
+        {
+          $ErrorActionPreference = 'Continue'
+          $all = @(& az @args 2>&1)
+          $exitCode = $LASTEXITCODE
+          $errors = @($all | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
+          $output = @($all | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
+          $whole = ($errors -join ' ') -replace '\s+', ' '
+          $text = if ($whole.Length -gt 600) { $whole.Substring(0, 600) + '...' } else { $whole }
+          [pscustomobject]@{ ExitCode = $exitCode; Output = $output; Error = $whole; Text = $text }
+        }
+
+        # --- Reading a PDB's GUID and age ----------------------------------------------------------------------------
+        # MSF 7.00: a superblock (block size at 32, block count at 40, directory size at 44, and from 52 the blocks
+        # holding the list of the directory's blocks: one for a small PDB, several for a large one, each holding block
+        # size / 4 entries), then the stream directory (stream count, each stream's size, each stream's blocks). Stream 1
+        # is the PDB info stream (version, signature, age, GUID); stream 3 the DBI stream (version signature -1, version,
+        # age). Only the blocks needed are read, as a PDB can be hundreds of megabytes.
+        function Read-MsfBlock($reader, [uint32]$index, [uint32]$blockSize, [uint32]$blockCount)
+        {
+          if ($index -ge $blockCount) { throw "block $index is past the end of the file" }
+          $reader.BaseStream.Position = [int64]$index * $blockSize
+          $bytes = $reader.ReadBytes([int]$blockSize)
+          if ($bytes.Length -ne $blockSize) { throw "block $index is cut short" }
+          ,$bytes
+        }
+
+        # Returns the symbol-server id, upper-case (<GUID><age>), or $null for a portable PDB.
+        function Get-PdbId([string]$path)
+        {
+          $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+          try
+          {
+            $reader = New-Object IO.BinaryReader($stream)
+            $head = $reader.ReadBytes(56)
+            if ($head.Length -ge 4 -and [Text.Encoding]::ASCII.GetString($head, 0, 4) -ceq 'BSJB') { return $null }
+            $magic = [Text.Encoding]::ASCII.GetBytes("Microsoft C/C++ MSF 7.00`r`n") + [byte[]](0x1A, 0x44, 0x53, 0, 0, 0)
+            if ($head.Length -lt 56) { throw 'it is too short to be a PDB' }
+            for ($i = 0; $i -lt $magic.Length; $i++) { if ($head[$i] -ne $magic[$i]) { throw 'it is not an MSF 7.00 PDB' } }
+
+            $blockSize = [BitConverter]::ToUInt32($head, 32)
+            $blockCount = [BitConverter]::ToUInt32($head, 40)
+            $directorySize = [BitConverter]::ToUInt32($head, 44)
+            if (@(512, 1024, 2048, 4096, 8192, 16384, 32768) -notcontains $blockSize) { throw "block size $blockSize is not one MSF uses" }
+            if ([int64]$blockCount * $blockSize -gt $stream.Length) { throw 'it is shorter than its superblock says' }
+            if ($directorySize -lt 8 -or $directorySize -gt 67108864) { throw "its stream directory size $directorySize is not plausible" }
+            $directoryBlocks = [int][Math]::Ceiling($directorySize / $blockSize)
+            $mapBlocks = [int][Math]::Ceiling($directoryBlocks * 4 / $blockSize)
+            if (52 + 4 * $mapBlocks -gt $blockSize) { throw 'its stream directory is larger than its superblock can list' }
+
+            $superblock = Read-MsfBlock $reader 0 $blockSize $blockCount
+            $map = New-Object byte[] ($mapBlocks * $blockSize)
+            for ($i = 0; $i -lt $mapBlocks; $i++)
+            {
+              $block = Read-MsfBlock $reader ([BitConverter]::ToUInt32($superblock, 52 + 4 * $i)) $blockSize $blockCount
+              [Array]::Copy($block, 0, $map, $i * $blockSize, $blockSize)
+            }
+            $directory = New-Object byte[] ($directoryBlocks * $blockSize)
+            for ($i = 0; $i -lt $directoryBlocks; $i++)
+            {
+              $block = Read-MsfBlock $reader ([BitConverter]::ToUInt32($map, $i * 4)) $blockSize $blockCount
+              [Array]::Copy($block, 0, $directory, $i * $blockSize, $blockSize)
+            }
+
+            $streamCount = [BitConverter]::ToUInt32($directory, 0)
+            if ($streamCount -lt 2 -or 4 + 4 * [int64]$streamCount -gt $directorySize) { throw "its stream count $streamCount is not plausible" }
+            $nil = [uint32]::MaxValue
+            # The first block of each stream: the block lists follow the sizes, in stream order.
+            $firstBlockOffsets = New-Object 'int64[]' $(if ($streamCount -lt 4) { [int]$streamCount } else { 4 })
+            $offset = 4 + 4 * [int64]$streamCount
+            for ($s = 0; $s -lt $firstBlockOffsets.Length; $s++)
+            {
+              $firstBlockOffsets[$s] = $offset
+              $size = [BitConverter]::ToUInt32($directory, 4 + 4 * $s)
+              if ($size -ne $nil) { $offset += 4 * [int64][Math]::Ceiling($size / $blockSize) }
+            }
+
+            # The first $length bytes of stream $s, which fit in its first block.
+            $readStreamStart = {
+              param([int]$s, [int]$length)
+              $size = [BitConverter]::ToUInt32($directory, 4 + 4 * $s)
+              if ($size -eq $nil -or $size -lt $length) { return $null }
+              if ($firstBlockOffsets[$s] + 4 -gt $directorySize) { throw "stream $s's block list is past the directory's end" }
+              $block = Read-MsfBlock $reader ([BitConverter]::ToUInt32($directory, [int]$firstBlockOffsets[$s])) $blockSize $blockCount
+              ,$block
+            }
+
+            $info = & $readStreamStart 1 28
+            if (-not $info) { throw 'it has no PDB info stream' }
+            $age = [BitConverter]::ToUInt32($info, 8)
+            $guid = [Guid]::new([byte[]]$info[12..27])
+            if ($streamCount -gt 3)
+            {
+              $dbi = & $readStreamStart 3 12
+              if ($dbi -and [BitConverter]::ToInt32($dbi, 0) -eq -1) { $age = [BitConverter]::ToUInt32($dbi, 8) }
+            }
+            $guid.ToString('N').ToUpperInvariant() + $age.ToString('X')
+          }
+          finally
+          {
+            $stream.Dispose()
+          }
+        }
+
+        # --- Storage ---------------------------------------------------------------------------------------------------
+        $blobBase = "https://$account.blob.core.windows.net/$container"
+        New-Item -ItemType Directory -Force -Path $work | Out-Null
+        $getHeaders = Join-Path $work 'get-headers.json'
+        $putHeaders = Join-Path $work 'put-headers.json'
+        $tagsBody = Join-Path $work 'tags-body.xml'
+        $tagsFile = Join-Path $work 'tags.xml'
+        $metaHeaders = Join-Path $work 'meta-headers.json'
+        $utf8 = New-Object Text.UTF8Encoding($false)
+        [IO.File]::WriteAllText($getHeaders, '{"x-ms-version":"2021-12-02"}', $utf8)
+
+        # The blob's tags in order, or 'missing' when there is no such blob. Get Blob Tags through az rest, as the
+        # `az storage blob tag` commands need a preview extension.
+        function Get-BlobTags([string]$name)
+        {
+          if (Test-Path -LiteralPath $tagsFile) { Remove-Item -LiteralPath $tagsFile -Force }
+          $result = Invoke-Az rest --method get --url "$blobBase/$($name)?comp=tags" --resource 'https://storage.azure.com' --headers "@$getHeaders" --output-file $tagsFile
+          if ($result.ExitCode -ne 0)
+          {
+            # az rest's error is the status text and the body: "The specified blob does not exist.(<?xml ...><Code>BlobNotFound</Code>...".
+            if ($result.Error -match '<Code>BlobNotFound</Code>') { return 'missing' }
+            throw "reading its tags failed (exit $($result.ExitCode)). $($result.Text)"
+          }
+          $xml = [xml](([IO.File]::ReadAllText($tagsFile)).TrimStart([char]0xFEFF))
+          $tags = New-Object 'System.Collections.Generic.List[object]'
+          foreach ($node in @($xml.SelectNodes('/Tags/TagSet/Tag')))
+          {
+            $tags.Add([pscustomobject]@{ Key = $node.SelectSingleNode('Key').InnerText; Value = $node.SelectSingleNode('Value').InnerText })
+          }
+          ,$tags
+        }
+
+        # Sets the blob's channel tag, keeping its other tags, only if the channel is still $current. False when it
+        # was not (another build changed it since it was read).
+        function Set-ChannelTag([string]$name, $tags, [string]$current, [string]$new)
+        {
+          $entries = foreach ($tag in $tags)
+          {
+            $value = if ($tag.Key -ceq 'channel') { $new } else { $tag.Value }
+            $key = [Security.SecurityElement]::Escape($tag.Key)
+            $value = [Security.SecurityElement]::Escape($value)
+            "<Tag><Key>$key</Key><Value>$value</Value></Tag>"
+          }
+          [IO.File]::WriteAllText($tagsBody, "<?xml version=`"1.0`" encoding=`"utf-8`"?><Tags><TagSet>$($entries -join '')</TagSet></Tags>", $utf8)
+          $headers = [ordered]@{ 'x-ms-version' = '2021-12-02'; 'Content-Type' = 'application/xml; charset=utf-8'; 'x-ms-if-tags' = "`"channel`" = '$current'" }
+          [IO.File]::WriteAllText($putHeaders, (ConvertTo-Json -InputObject $headers -Compress), $utf8)
+          $result = Invoke-Az rest --method put --url "$blobBase/$($name)?comp=tags" --resource 'https://storage.azure.com' --headers "@$putHeaders" --body "@$tagsBody"
+          if ($result.ExitCode -eq 0) { return $true }
+          if ($result.Error -match 'ConditionNotMet|Precondition Failed') { return $false }
+          throw "setting its tags failed (exit $($result.ExitCode)). $($result.Text)"
+        }
+
+        # Restarts the blob's retention: Set Blob Metadata (lastbuild=<this build's id>) moves its Last-Modified, which the
+        # lifecycle rules count from, where Set Blob Tags moves nothing. Only if the channel is still $current, as for a
+        # raise; false when it was not. The step's blobs carry no other metadata, and this replaces all of it.
+        function Set-LastBuild([string]$name, [string]$current)
+        {
+          $headers = [ordered]@{ 'x-ms-version' = '2021-12-02'; 'x-ms-meta-lastbuild' = $lastBuild; 'x-ms-if-tags' = "`"channel`" = '$current'" }
+          [IO.File]::WriteAllText($metaHeaders, (ConvertTo-Json -InputObject $headers -Compress), $utf8)
+          $result = Invoke-Az rest --method put --url "$blobBase/$($name)?comp=metadata" --resource 'https://storage.azure.com' --headers "@$metaHeaders"
+          if ($result.ExitCode -eq 0) { return $true }
+          if ($result.Error -match 'ConditionNotMet|Precondition Failed') { return $false }
+          throw "restarting its retention failed (exit $($result.ExitCode)). $($result.Text)"
+        }
+
+        # A blob already there: raise its channel when this build's is kept longer, never lower it, and restart its
+        # retention, as this build needs it as long as its own would be kept (an rc or win2d one is kept for good, so
+        # is left).
+        # $tags is what was just read, if anything; each later attempt reads them again.
+        function Update-Channel([string]$name, $tags)
+        {
+          for ($attempt = 1; $attempt -le 3; $attempt++)
+          {
+            if ($attempt -gt 1 -or $null -eq $tags -or $tags -is [string]) { $tags = Get-BlobTags $name }
+            if ($tags -is [string]) { throw 'it was there a moment ago and has gone' }
+            $tag = @($tags | Where-Object { $_.Key -ceq 'channel' }) | Select-Object -First 1
+            if (-not $tag)
+            {
+              Write-Host "Already there: $container/$name, with no channel tag, so kept by every rule; left as it is"
+              return 'kept'
+            }
+            $current = $tag.Value
+            if ($channels -cnotcontains $current)
+            {
+              Write-Host "Already there: $container/$name, channel '$current', which no rule here knows; left as it is"
+              return 'kept'
+            }
+            if ($ranks[$current] -ge $ranks[$channel])
+            {
+              if ($keptForGood -ccontains $current)
+              {
+                Write-Host "Already there: $container/$name ($current)"
+                return 'kept'
+              }
+              if (Set-LastBuild $name $current)
+              {
+                Write-Host "Already there: $container/$name ($current); its retention restarted"
+                return 'kept'
+              }
+              Write-Host "The channel of $container/$name changed while its retention was being restarted; reading it again"
+              continue
+            }
+            if (Set-ChannelTag $name $tags $current $channel)
+            {
+              if ($keptForGood -ccontains $channel -or (Set-LastBuild $name $channel))
+              {
+                Write-Host "Already there: $container/$name; channel $current raised to $channel"
+              }
+              else
+              {
+                # Another build changed it again since; that build restarts its retention.
+                Write-Host "Already there: $container/$name; channel $current raised to $channel, and changed again since by another build"
+              }
+              return 'raised'
+            }
+            Write-Host "The channel of $container/$name changed while it was being raised; reading it again"
+          }
+          throw 'its channel kept changing while it was being raised'
+        }
+
+        # Uploads one PDB create-only with this build's channel, or raises the channel of the one already there.
+        function Publish-Pdb([string]$name, [string]$file)
+        {
+          $tags = Get-BlobTags $name
+          if ($tags -is [string])
+          {
+            $result = Invoke-Az storage blob upload --account-name $account --container-name $container --name $name --file $file --tags "channel=$channel" --overwrite false --auth-mode login --max-connections 4 --no-progress -o none
+            if ($result.ExitCode -eq 0)
+            {
+              Write-Host "Uploaded $container/$name ($channel)"
+              return 'uploaded'
+            }
+            # Another build uploaded it since it was looked for: the same content, so only its channel matters.
+            if ($result.Error -notmatch 'BlobAlreadyExists|blob already exists') { throw "upload failed (exit $($result.ExitCode)). $($result.Text)" }
+            $tags = $null
+          }
+          Update-Channel $name $tags
+        }
+
+        # --- The .appxsym files ------------------------------------------------------------------------------------------
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+        $folders = @(Get-ChildItem -LiteralPath $root -Directory -Filter $pattern -ErrorAction SilentlyContinue)
+        $sources = New-Object 'System.Collections.Generic.List[object]'
+        # Name and size: the same file, when found loose and zipped.
+        $sourceKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($folder in $folders)
+        {
+          foreach ($file in @(Get-ChildItem -LiteralPath $folder.FullName -Recurse -File -Filter '*.appxsym' | Sort-Object FullName))
+          {
+            if ($sourceKeys.Add("$($file.Name)|$($file.Length)")) { $sources.Add([pscustomobject]@{ Name = $file.Name; Path = $file.FullName; Entry = $null }) }
+          }
+        }
+        foreach ($folder in $folders)
+        {
+          $archives = @(Get-ChildItem -LiteralPath $folder.FullName -Recurse -File | Where-Object { $_.Extension -in '.zip', '.msixupload', '.appxupload' } | Sort-Object FullName)
+          foreach ($archive in $archives)
+          {
+            try
+            {
+              $zip = [IO.Compression.ZipFile]::OpenRead($archive.FullName)
+              try
+              {
+                foreach ($entry in @($zip.Entries | Where-Object { $_.Name -like '*.appxsym' }))
+                {
+                  if ($sourceKeys.Add("$($entry.Name)|$($entry.Length)")) { $sources.Add([pscustomobject]@{ Name = $entry.Name; Path = $archive.FullName; Entry = $entry.FullName }) }
+                }
+              }
+              finally { $zip.Dispose() }
+            }
+            catch
+            {
+              Add-Failure "Could not look inside $($archive.FullName) for symbols: $($_.Exception.Message)"
+            }
+          }
+        }
+
+        Write-Host "Channel: $channel. Account: $account, container: $container."
+        if ($sources.Count -eq 0)
+        {
+          Write-LogWarning "No .appxsym in $root\$pattern, loose or zipped; no symbols published for this build."
+          Write-Host '##vso[task.complete result=SucceededWithIssues;]'
+          exit 0
+        }
+
+        $published = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        $index = 0
+        foreach ($source in $sources)
+        {
+          $index++
+          $folder = Join-Path $work "appxsym-$index"
+          if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+          New-Item -ItemType Directory -Path $folder | Out-Null
+          try
+          {
+            $appxsym = $source.Path
+            if ($source.Entry)
+            {
+              Write-Host "Symbols: $($source.Name), in $($source.Path)"
+              $outer = [IO.Compression.ZipFile]::OpenRead($source.Path)
+              try
+              {
+                $appxsym = Join-Path $folder 'symbols.appxsym'
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($outer.GetEntry($source.Entry), $appxsym, $true)
+              }
+              finally { $outer.Dispose() }
+            }
+            else
+            {
+              Write-Host "Symbols: $($source.Path)"
+            }
+
+            $zip = [IO.Compression.ZipFile]::OpenRead($appxsym)
+            try
+            {
+              foreach ($entry in @($zip.Entries | Where-Object { $_.Name -like '*.pdb' -and $_.Length -gt 0 } | Sort-Object FullName))
+              {
+                $pdbName = $entry.Name.ToLowerInvariant()
+                if ($pdbName -cnotmatch '^[a-z0-9_][a-z0-9_.+-]*\.pdb$')
+                {
+                  Add-Failure "$($entry.FullName) in $($source.Name) has a name no symbol path can carry; not published."
+                  continue
+                }
+                $pdb = Join-Path $folder 'symbol.pdb'
+                try
+                {
+                  [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $pdb, $true)
+                  $id = Get-PdbId $pdb
+                  if (-not $id)
+                  {
+                    $state.Portable++
+                    Write-Host "Skipped $($entry.FullName): a portable PDB, which no native dump needs"
+                    continue
+                  }
+                  $name = "$pdbName/$($id.ToLowerInvariant())/$pdbName"
+                  if (-not $published.Add($name)) { continue }
+                  switch (Publish-Pdb $name $pdb)
+                  {
+                    'uploaded' { $state.Uploaded++ }
+                    'raised'   { $state.Raised++ }
+                    default    { $state.Kept++ }
+                  }
+                }
+                catch
+                {
+                  Add-Failure "$($entry.FullName) in $($source.Name) was not published: $($_.Exception.Message)"
+                }
+                finally
+                {
+                  if (Test-Path -LiteralPath $pdb) { Remove-Item -LiteralPath $pdb -Force }
+                }
+              }
+            }
+            finally { $zip.Dispose() }
+          }
+          catch
+          {
+            Add-Failure "Symbols in $($source.Name) were not published: $($_.Exception.Message)"
+          }
+          finally
+          {
+            Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+          }
+        }
+
+        Write-Host "Symbols: $($state.Uploaded) uploaded, $($state.Kept) already there, $($state.Raised) raised to $channel, $($state.Portable) portable skipped, $($state.Failed) not published."
+        if ($state.Failed -gt 0)
+        {
+          Write-LogWarning "$($state.Failed) symbol file(s) were not published to $container (see the warnings above); the build itself is published. Re-run the stage to retry them."
+          Write-Host '##vso[task.complete result=SucceededWithIssues;]'
+        }
+        # The last az call may have been an expected refusal (a blob already there), which exits 1; AzureCLI@2 fails a
+        # step on the exit code it is left with.
+        exit 0

@@ -17,10 +17,11 @@
 #
 # SYMBOLS. Drawboard's apps ship Microsoft.Graphics.Canvas.dll from this package, so a crash or hang dump of them
 # can only show Win2D's own frames with the PDB of that exact build (a rebuild of the same commit makes PDBs with
-# other ids). Symbols are published exactly as the monorepo's pipelines publish theirs (its Pdf/pipelines/README.md,
-# "Symbols."), with its own templates, so the two cannot disagree on a key or a tag: the Symbols stage is
-# Pdf/pipelines/templates/stages-publish-symbols.yml from the monorepo (a stage of its own that nothing depends on,
-# run only once the push succeeded), and its step, steps-publish-symbols.yml, uploads every PDB of every .appxsym in
+# other ids). Symbols are published as the monorepo's pipelines publish theirs (its Pdf/pipelines/README.md,
+# "Symbols."), with a copy of its templates in .pipelines/templates, taken at a named monorepo commit (their headers
+# say which, what differs, and how to see what has changed there since). Nothing here refers to the monorepo, so this
+# pipeline runs without it. The Symbols stage is stages-publish-symbols.yml (a stage of its own that nothing depends
+# on, run only once the push succeeded), and its step, steps-publish-symbols.yml, uploads every PDB of every .appxsym in
 # the run's Win2D-symbols artifact to the private `pdb` container of the `winappdiagnostics` storage account, at
 #   microsoft.graphics.canvas.pdb/<GUID><age>/microsoft.graphics.canvas.pdb      (lower-case, as symstore keys it)
 # where the tray's symbol proxy (srv*<cache>*http://localhost:51990) and the crash dump job find them. The one Win2D
@@ -30,10 +31,9 @@
 #
 # The channel is Win2D's own: channel=win2d. The container's lifecycle rules delete only nightly, review and
 # selfhosting, so a win2d PDB is kept for good, and the step never lowers or re-tags it, nor restarts its
-# retention, when an app build ships the same PDB. A PDB already there is never uploaded again, so a re-run of the
-# stage only fills in what is missing. Only publish runs store symbols: PR runs and unticked runs push nothing, so no
-# dump can need their PDBs. The step needs to know win2d as a channel: until the monorepo's develop has that, the
-# Symbols stage ends SucceededWithIssues ("Channel 'win2d' is not ...") and stores nothing; re-run it once it does.
+# retention, when an app build ships the same PDB: the copy here knows win2d, and the monorepo's step leaves a channel
+# it doesn't know as it is. A PDB already there is never uploaded again, so a re-run of the stage only fills in what is
+# missing. Only publish runs store symbols: PR runs and unticked runs push nothing, so no dump can need their PDBs.
 #
 # A version published before its symbols were (1.28.3.1, the first with PDBs in the package, or one whose Symbols
 # stage failed and can no longer be re-run): run this pipeline on uwp/main with "Only publish the symbols of" set
@@ -46,16 +46,12 @@
 #     Build Service (drawboard)", or "Project Collection Build Service (drawboard)" if the pipeline's project doesn't
 #     limit job authorization scope to itself. Reader is enough for a symbols-only run, which only downloads.
 #   * The symbols, which are set up once for the monorepo (its Pdf/pipelines/README.md, one-time setup item 7):
-#     - The GitHub service connection named in `resources` below must exist in this pipeline's project and reach
-#       DrawboardLtd/drawboard-windows-monorepo; the first run asks to permit this pipeline to use that repository.
 #     - The ARM service connection winappdiagnostics-pdb (id b3eb6acb-58f3-43c7-8e60-c394b62b9ab1, the step's
 #       default) has "Grant access permission to all pipelines" off: add this pipeline under its Security >
 #       Pipeline permissions, or click View > Permit on the first publish run's Symbols stage. If this pipeline is
 #       not in the project that holds the connection, share the connection with this pipeline's project first
 #       (Project settings > Service connections > winappdiagnostics-pdb > Security > Project permissions).
-#     - Its Branch control check (Approvals and checks) tests the branch of every repository in the run: add
-#       refs/heads/uwp/main to its allowed branches. The monorepo is checked out at refs/heads/develop, which it
-#       already allows.
+#     - Its Branch control check (Approvals and checks): add refs/heads/uwp/main to its allowed branches.
 #     Nothing else changes: the connection's role, the container and its lifecycle rules are the monorepo's.
 
 trigger: none
@@ -77,15 +73,6 @@ parameters:
 
 name: $(Date:yyyyMMdd)$(Rev:.r)
 
-# The monorepo, for its symbol upload step, so a Win2D PDB is keyed, tagged and kept exactly as the apps' own are.
-resources:
-  repositories:
-  - repository: monorepo
-    type: github
-    endpoint: github.com_drawboard-ci
-    name: DrawboardLtd/drawboard-windows-monorepo
-    ref: refs/heads/develop
-
 # Visual Studio 2022 with the v143 UWP C++ tools for ARM64, Windows SDK 19041, and the .NET Framework 4.7.2
 # targeting pack for the docs: https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md
 pool:
@@ -93,7 +80,7 @@ pool:
 
 variables:
   feed: https://pkgs.dev.azure.com/drawboard/Drawboard.Shared/_packaging/Drawboard.Win2D/nuget/v3/index.json
-  # The agent image stages-publish-symbols.yml (from the monorepo) runs its job on.
+  # The agent image templates/stages-publish-symbols.yml runs its job on.
   agentVmImage: windows-2022
 
 stages:
@@ -242,11 +229,11 @@ stages:
           targetPath: $(Build.ArtifactStagingDirectory)/Win2D-symbols
           artifact: Win2D-symbols
 
-# The monorepo's own symbols stage, as each of its pipelines runs after its deploy: a stage of its own that nothing
+# The symbols stage (copied from the monorepo, which runs it after each app's deploy): a stage of its own that nothing
 # depends on, run only once the stage before it succeeded (for a publish run, once the push did: a version the feed
 # refused was never shipped by this run), so the connection's Permit and any symbol failure stay out of the publish.
 - ${{ if or(eq(parameters.publish, true), ne(parameters.symbolsOnly, 'none')) }}:
-  - template: Pdf/pipelines/templates/stages-publish-symbols.yml@monorepo
+  - template: templates/stages-publish-symbols.yml
     parameters:
       stageName: Symbols
       displayName: Publish symbols
