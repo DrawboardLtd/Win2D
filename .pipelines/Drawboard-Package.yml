@@ -4,19 +4,55 @@
 #
 # Every run builds and checks the package (build\drawboard\Build-Win2DPackage.ps1, which also runs locally) and
 # keeps it as the run's "package" artifact. PRs into uwp/main run it, so a change that breaks the package shows
-# up before it merges. A publish run then pushes the package it has just built and checked.
+# up before it merges. A publish run then pushes the package it has just built and checked, and its Symbols stage
+# puts the package's PDBs in the symbol store (below).
 #
 # To release a new version:
 #   1. In a PR into uwp/main, bump build\nuget\VERSION and add it to CHANGELOG.md. Azure Artifacts never lets a
 #      version be replaced, and Microsoft's builds on nuget.org own the three-part numbers, so add to the fourth
 #      part (1.28.3.1, 1.28.3.2, ...).
-#   2. Run this pipeline on uwp/main with "Publish to the Drawboard.Win2D feed" ticked.
+#   2. Run this pipeline on uwp/main with "Publish to the Drawboard.Win2D feed" ticked. Check the Symbols stage
+#      went green, not orange: orange (SucceededWithIssues) means a PDB was not stored; re-run that stage.
 #   3. Pin the version in the Drawboard monorepo's Shared\Directory.Packages.props.
 #
-# One-time setup in Azure DevOps: the identity this pipeline runs as needs the Feed Publisher (Contributor) role
-# on the Drawboard.Win2D feed (Drawboard.Shared project > Artifacts > Drawboard.Win2D > Feed settings >
-# Permissions). That's "<project> Build Service (drawboard)", or "Project Collection Build Service (drawboard)" if
-# the pipeline's project doesn't limit job authorization scope to itself.
+# SYMBOLS. Drawboard's apps ship Microsoft.Graphics.Canvas.dll from this package, so a crash or hang dump of them
+# can only show Win2D's own frames with the PDB of that exact build (a rebuild of the same commit makes PDBs with
+# other ids). Symbols are published as the monorepo's pipelines publish theirs (its Pdf/pipelines/README.md,
+# "Symbols."), with a copy of its templates in .pipelines/templates, taken at a named monorepo commit (their headers
+# say which, what differs, and how to see what has changed there since). Nothing here refers to the monorepo, so this
+# pipeline runs without it. The Symbols stage is stages-publish-symbols.yml (a stage of its own that nothing depends
+# on, run only once the push succeeded), and its step, steps-publish-symbols.yml, uploads every PDB of every .appxsym in
+# the run's Win2D-symbols artifact to the private `pdb` container of the `winappdiagnostics` storage account, at
+#   microsoft.graphics.canvas.pdb/<GUID><age>/microsoft.graphics.canvas.pdb      (lower-case, as symstore keys it)
+# where the tray's symbol proxy (srv*<cache>*http://localhost:51990) and the crash dump job find them. The one Win2D
+# part is the adapter: the monorepo's artifacts carry .appxsym files and this one a .nupkg, so before the push the
+# Package stage takes the x86, x64 and ARM64 Microsoft.Graphics.Canvas.pdb out of the package it is about to push
+# (build\drawboard\Export-Win2DSymbols.ps1) into Win2D.uwp.<version>.appxsym, kept as the Win2D-symbols artifact.
+#
+# The channel is Win2D's own: channel=win2d. The container's lifecycle rules delete only nightly, review and
+# selfhosting, so a win2d PDB is kept for good, and the step never lowers or re-tags it, nor restarts its
+# retention, when an app build ships the same PDB: the copy here knows win2d, and the monorepo's step leaves a channel
+# it doesn't know as it is. A PDB already there is never uploaded again, so a re-run of the stage only fills in what is
+# missing. Only publish runs store symbols: PR runs and unticked runs push nothing, so no dump can need their PDBs.
+#
+# A version published before its symbols were (1.28.3.1, the first with PDBs in the package, or one whose Symbols
+# stage failed and can no longer be re-run): run this pipeline on uwp/main with "Only publish the symbols of" set
+# to that version. It builds nothing and pushes nothing; its FetchPackage stage downloads that version from the
+# feed and keeps the PDBs inside it as the Win2D-symbols artifact, and the same Symbols stage stores them.
+#
+# One-time setup in Azure DevOps:
+#   * The identity this pipeline runs as needs the Feed Publisher (Contributor) role on the Drawboard.Win2D feed
+#     (Drawboard.Shared project > Artifacts > Drawboard.Win2D > Feed settings > Permissions). That's "<project>
+#     Build Service (drawboard)", or "Project Collection Build Service (drawboard)" if the pipeline's project doesn't
+#     limit job authorization scope to itself. Reader is enough for a symbols-only run, which only downloads.
+#   * The symbols, which are set up once for the monorepo (its Pdf/pipelines/README.md, one-time setup item 7):
+#     - The ARM service connection winappdiagnostics-pdb (id b3eb6acb-58f3-43c7-8e60-c394b62b9ab1, the step's
+#       default) has "Grant access permission to all pipelines" off: add this pipeline under its Security >
+#       Pipeline permissions, or click View > Permit on the first publish run's Symbols stage. If this pipeline is
+#       not in the project that holds the connection, share the connection with this pipeline's project first
+#       (Project settings > Service connections > winappdiagnostics-pdb > Security > Project permissions).
+#     - Its Branch control check (Approvals and checks): add refs/heads/uwp/main to its allowed branches.
+#     Nothing else changes: the connection's role, the container and its lifecycle rules are the monorepo's.
 
 trigger: none
 
@@ -30,6 +66,10 @@ parameters:
   displayName: Publish to the Drawboard.Win2D feed (uwp/main only)
   type: boolean
   default: false
+- name: symbolsOnly
+  displayName: Only publish the symbols of this version already on the feed, building nothing (uwp/main only; 'none' to build)
+  type: string
+  default: none
 
 name: $(Date:yyyyMMdd)$(Rev:.r)
 
@@ -40,72 +80,172 @@ pool:
 
 variables:
   feed: https://pkgs.dev.azure.com/drawboard/Drawboard.Shared/_packaging/Drawboard.Win2D/nuget/v3/index.json
+  # The agent image templates/stages-publish-symbols.yml runs its job on.
+  agentVmImage: windows-2022
 
-jobs:
-- job: Package
-  displayName: Build and check Win2D.uwp
-  timeoutInMinutes: 180
-  steps:
-  - checkout: self
-    clean: true
+stages:
+- ${{ if eq(parameters.symbolsOnly, 'none') }}:
+  - stage: Package
+    displayName: Build and check Win2D.uwp
+    jobs:
+    - job: Package
+      displayName: Build and check Win2D.uwp
+      timeoutInMinutes: 180
+      steps:
+      - checkout: self
+        clean: true
 
-  - ${{ if eq(parameters.publish, true) }}:
-    - task: PowerShell@2
-      displayName: Check this is uwp/main
-      inputs:
-        pwsh: true
-        targetType: inline
-        script: |
-          if ('$(Build.SourceBranch)' -ne 'refs/heads/uwp/main')
-          {
-            throw "Only uwp/main is published, not $(Build.SourceBranch). Merge it into uwp/main first."
-          }
+      - ${{ if eq(parameters.publish, true) }}:
+        - task: PowerShell@2
+          displayName: Check this is uwp/main
+          inputs:
+            pwsh: true
+            targetType: inline
+            script: |
+              if ('$(Build.SourceBranch)' -ne 'refs/heads/uwp/main')
+              {
+                throw "Only uwp/main is published, not $(Build.SourceBranch). Merge it into uwp/main first."
+              }
 
-  - task: PowerShell@2
-    displayName: Read the version
-    inputs:
-      pwsh: true
-      targetType: inline
-      script: |
-        $version = (Get-Content build\nuget\VERSION -TotalCount 1).Trim()
-        $preRelease = Get-Content build\nuget\VERSION-PRERELEASE -TotalCount 1 -ErrorAction SilentlyContinue
-        if ($preRelease) { $version = $version + '-' + $preRelease.Trim() }
-        Write-Host "##vso[task.setvariable variable=packageVersion]$version"
-        Write-Host "##vso[build.updatebuildnumber]Win2D.uwp $version ($(Build.BuildNumber))"
+      - task: PowerShell@2
+        displayName: Read the version
+        inputs:
+          pwsh: true
+          targetType: inline
+          script: |
+            $version = (Get-Content build\nuget\VERSION -TotalCount 1).Trim()
+            $preRelease = Get-Content build\nuget\VERSION-PRERELEASE -TotalCount 1 -ErrorAction SilentlyContinue
+            if ($preRelease) { $version = $version + '-' + $preRelease.Trim() }
+            Write-Host "##vso[task.setvariable variable=packageVersion]$version"
+            Write-Host "##vso[build.updatebuildnumber]Win2D.uwp $version ($(Build.BuildNumber))"
 
-  - task: NuGetToolInstaller@1
-    displayName: Install nuget.exe
+      - task: NuGetToolInstaller@1
+        displayName: Install nuget.exe
 
-  - task: PowerShell@2
-    displayName: Build and check the package
-    inputs:
-      pwsh: true
-      filePath: build/drawboard/Build-Win2DPackage.ps1
+      - task: PowerShell@2
+        displayName: Build and check the package
+        inputs:
+          pwsh: true
+          filePath: build/drawboard/Build-Win2DPackage.ps1
 
-  - task: PublishPipelineArtifact@1
-    displayName: Keep the package
-    inputs:
-      targetPath: bin/Win2D.uwp.$(packageVersion).nupkg
-      artifact: package
+      - task: PublishPipelineArtifact@1
+        displayName: Keep the package
+        inputs:
+          targetPath: bin/Win2D.uwp.$(packageVersion).nupkg
+          artifact: package
 
-  - task: PublishPipelineArtifact@1
-    displayName: Keep the build logs
-    condition: failed()
-    inputs:
-      targetPath: bin/logs
-      artifact: logs
+      - task: PublishPipelineArtifact@1
+        displayName: Keep the build logs
+        condition: failed()
+        inputs:
+          targetPath: bin/logs
+          artifact: logs
 
-  # The package pushed is the one this run has just built and checked
-  - ${{ if eq(parameters.publish, true) }}:
-    - task: NuGetAuthenticate@1
-      displayName: Sign in to the Drawboard feeds
 
-    # A version already on the feed fails here (409 Conflict): bump build\nuget\VERSION.
-    - task: PowerShell@2
-      displayName: Publish to the Drawboard.Win2D feed
-      inputs:
-        pwsh: true
-        targetType: inline
-        script: |
-          nuget push 'bin\Win2D.uwp.$(packageVersion).nupkg' -Source '$(feed)' -ApiKey az -NonInteractive
-          if ($LASTEXITCODE -ne 0) { throw "nuget push failed (exit $LASTEXITCODE)." }
+      - ${{ if eq(parameters.publish, true) }}:
+        # The PDBs the Symbols stage stores, taken out of the package about to be pushed, so they are the ones it
+        # ships. Before the push: a package they can't be taken out of is not published.
+        - task: PowerShell@2
+          displayName: Take the PDBs out of the package
+          inputs:
+            pwsh: true
+            filePath: build/drawboard/Export-Win2DSymbols.ps1
+            arguments: -Package 'bin/Win2D.uwp.$(packageVersion).nupkg' -OutputDirectory '$(Build.ArtifactStagingDirectory)/Win2D-symbols'
+
+        - task: PublishPipelineArtifact@1
+          displayName: Keep the symbols
+          inputs:
+            targetPath: $(Build.ArtifactStagingDirectory)/Win2D-symbols
+            artifact: Win2D-symbols
+
+        # The package pushed is the one this run has just built and checked
+        - task: NuGetAuthenticate@1
+          displayName: Sign in to the Drawboard feeds
+
+        # A version already on the feed fails here (409 Conflict): bump build\nuget\VERSION.
+        - task: PowerShell@2
+          displayName: Publish to the Drawboard.Win2D feed
+          inputs:
+            pwsh: true
+            targetType: inline
+            script: |
+              nuget push 'bin\Win2D.uwp.$(packageVersion).nupkg' -Source '$(feed)' -ApiKey az -NonInteractive
+              if ($LASTEXITCODE -ne 0) { throw "nuget push failed (exit $LASTEXITCODE)." }
+
+# A symbols-only run: the PDBs of a version already on the feed, as the run's Win2D-symbols artifact, for the
+# Symbols stage to store. Builds and pushes nothing.
+- ${{ if ne(parameters.symbolsOnly, 'none') }}:
+  - stage: FetchPackage
+    displayName: Take the symbols out of Win2D.uwp ${{ parameters.symbolsOnly }}
+    jobs:
+    - job: FetchPackage
+      displayName: Take the symbols out of Win2D.uwp ${{ parameters.symbolsOnly }}
+      timeoutInMinutes: 30
+      steps:
+      - checkout: self
+        fetchDepth: 1
+
+      - task: PowerShell@2
+        displayName: Check this is uwp/main
+        inputs:
+          pwsh: true
+          targetType: inline
+          script: |
+            if ('$(Build.SourceBranch)' -ne 'refs/heads/uwp/main')
+            {
+              throw "Only uwp/main publishes symbols, not $(Build.SourceBranch)."
+            }
+
+      - task: NuGetToolInstaller@1
+        displayName: Install nuget.exe
+
+      - task: NuGetAuthenticate@1
+        displayName: Sign in to the Drawboard feeds
+
+      - task: PowerShell@2
+        displayName: Download Win2D.uwp ${{ parameters.symbolsOnly }} from the Drawboard.Win2D feed
+        env:
+          SYMBOLS_VERSION: ${{ parameters.symbolsOnly }}
+          PACKAGE_DIR: $(Agent.TempDirectory)/package
+        inputs:
+          pwsh: true
+          targetType: inline
+          script: |
+            $version = $env:SYMBOLS_VERSION.Trim()
+            if ($version -notmatch '^[0-9]+(\.[0-9]+){2,3}(-[0-9A-Za-z][0-9A-Za-z.-]*)?$') { throw "'$version' is not a package version." }
+            nuget install Win2D.uwp -Version $version -Source '$(feed)' -OutputDirectory $env:PACKAGE_DIR -DependencyVersion Ignore -DirectDownload -NonInteractive
+            if ($LASTEXITCODE -ne 0) { throw "nuget install failed (exit $LASTEXITCODE): is Win2D.uwp $version on the feed?" }
+
+      - task: PowerShell@2
+        displayName: Take the PDBs out of the package
+        inputs:
+          pwsh: true
+          filePath: build/drawboard/Export-Win2DSymbols.ps1
+          arguments: -Package '$(Agent.TempDirectory)/package' -OutputDirectory '$(Build.ArtifactStagingDirectory)/Win2D-symbols'
+
+      - task: PublishPipelineArtifact@1
+        displayName: Keep the symbols
+        inputs:
+          targetPath: $(Build.ArtifactStagingDirectory)/Win2D-symbols
+          artifact: Win2D-symbols
+
+# The symbols stage (copied from the monorepo, which runs it after each app's deploy): a stage of its own that nothing
+# depends on, run only once the stage before it succeeded (for a publish run, once the push did: a version the feed
+# refused was never shipped by this run), so the connection's Permit and any symbol failure stay out of the publish.
+- ${{ if or(eq(parameters.publish, true), ne(parameters.symbolsOnly, 'none')) }}:
+  - template: templates/stages-publish-symbols.yml
+    parameters:
+      stageName: Symbols
+      displayName: Publish symbols
+      ${{ if eq(parameters.symbolsOnly, 'none') }}:
+        dependsOn: [Package]
+        condition: succeeded('Package')
+      ${{ else }}:
+        dependsOn: [FetchPackage]
+        condition: succeeded('FetchPackage')
+      # The step runs only for deployTarget feature, qa or rc. Win2D has no deploy target of its own, and the channel
+      # below is given, so this only lets the step run.
+      deployTarget: rc
+      channel: win2d
+      artifact: Win2D-symbols
+      artifactPattern: Win2D-symbols
