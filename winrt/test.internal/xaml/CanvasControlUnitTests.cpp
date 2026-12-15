@@ -749,6 +749,104 @@ TEST_CLASS(CanvasControl_ExternalEvents)
         f.Control.Reset();
     }
 
+    //
+    // Keeps every Rendering delegate the control registers, independently of
+    // its removal, so a test can deliver a callback late, as XAML can when it
+    // was already raising the event (Win2D issue #830).
+    //
+    class RenderingCallbackCapturingAdapter : public CanvasControlTestAdapter
+    {
+    public:
+        std::vector<ComPtr<IEventHandler<IInspectable*>>> RenderingCallbacks;
+
+        virtual RegisteredEvent AddCompositionRenderingCallback(IEventHandler<IInspectable*>* value) override
+        {
+            RenderingCallbacks.push_back(value);
+            return CanvasControlTestAdapter::AddCompositionRenderingCallback(value);
+        }
+    };
+
+    struct CapturingFixture : public Fixture
+    {
+        std::shared_ptr<RenderingCallbackCapturingAdapter> CapturingAdapter;
+
+        CapturingFixture()
+            : CapturingAdapter(std::make_shared<RenderingCallbackCapturingAdapter>())
+        {
+            Adapter = CapturingAdapter;
+            Window = Adapter->GetCurrentMockWindow();
+            Adapter->CreateCanvasImageSourceMethod.AllowAnyCall();
+        }
+    };
+
+    TEST_METHOD_EX(CanvasControl_WhenChangedOffThreadAndUnloadedBeforeTheChangeArrives_NoRenderingHandlerIsAdded)
+    {
+        Fixture f;
+        f.Adapter->CreateCanvasImageSourceMethod.AllowAnyCall();
+        f.OnDraw.SetExpectedCalls(1);
+
+        f.CreateControl();
+        f.RenderSingleFrame();
+
+        // Invalidate from another thread: the change is queued for the UI thread.
+        f.Adapter->SetHasUIThreadAccess(false);
+        Assert::AreEqual(S_OK, f.Control->Invalidate());
+        f.Adapter->SetHasUIThreadAccess(true);
+        Assert::IsTrue(f.Adapter->HasPendingActionsOnUiThread());
+
+        // The control unloads before the queued change runs.
+        f.RaiseUnloadedEvent();
+
+        f.Adapter->CompositionRenderingEventSource->AddMethod.SetExpectedCalls(0);
+        f.OnDraw.SetExpectedCalls(0);
+        f.Adapter->TickUiThread();
+        f.RenderAnyNumberOfFrames();
+
+        // Reloading requests one frame.
+        f.Adapter->CompositionRenderingEventSource->AddMethod.SetExpectedCalls(1);
+        f.OnDraw.SetExpectedCalls(1);
+        f.Load();
+        f.RenderAnyNumberOfFrames();
+    }
+
+    TEST_METHOD_EX(CanvasControl_WhenALateCallbackFromAnEarlierRegistrationArrives_TheCurrentRegistrationStillDraws)
+    {
+        CapturingFixture f;
+        f.OnDraw.SetExpectedCalls(0);
+
+        f.CreateControl();                  // registration A
+        f.RaiseUnloadedEvent();             // releases A
+        f.Load();                           // registration B
+
+        Assert::AreEqual<size_t>(2, f.CapturingAdapter->RenderingCallbacks.size());
+        auto registrationA = f.CapturingAdapter->RenderingCallbacks.front();
+
+        // A's late callback neither draws nor releases B.
+        f.Adapter->CompositionRenderingEventSource->RemoveMethod.SetExpectedCalls(0);
+        Assert::AreEqual(S_OK, registrationA->Invoke(nullptr, nullptr));
+
+        // B still draws exactly once.
+        f.Adapter->CompositionRenderingEventSource->RemoveMethod.AllowAnyCall();
+        f.OnDraw.SetExpectedCalls(1);
+        f.RenderAnyNumberOfFrames();
+    }
+
+    TEST_METHOD_EX(CanvasControl_WhenTheControlIsDestroyed_ARetainedRenderingCallbackDoesNothing)
+    {
+        CapturingFixture f;
+        f.OnDraw.SetExpectedCalls(0);
+
+        f.CreateControl();
+        Assert::AreEqual<size_t>(1, f.CapturingAdapter->RenderingCallbacks.size());
+        auto callback = f.CapturingAdapter->RenderingCallbacks.back();
+
+        f.Control.Reset();
+
+        // The delegate holds only a weak reference, so it must not reach the
+        // destroyed control.
+        Assert::AreEqual(S_OK, callback->Invoke(nullptr, nullptr));
+    }
+
     TEST_METHOD_EX(CanvasControl_WhenDestroyed_UnregistersVisibilityChangedEvent)
     {
         Fixture f;

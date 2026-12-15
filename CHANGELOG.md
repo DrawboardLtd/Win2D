@@ -1,5 +1,9 @@
 # Win2D Changelog
 
+## Win2D 1.28.3.2 (Drawboard fork)
+_December 15, 2026_
+- Fix a use-after-free where XAML's `CompositionTarget.Rendering` event calls a destroyed `CanvasControl` ([#830](https://github.com/microsoft/Win2D/issues/830)). The Rendering callback now holds a weak reference to the control, is never armed while the control is unloaded, and ignores a late callback from an earlier registration. Microsoft's 1.28.3 still has it: it hangs the UI thread or crashes in `CanvasControl::OnCompositionRendering` when a control is invalidated from a background thread while it is removed.
+
 ## Win2D 1.28.3.1 (Drawboard fork)
 _October 28, 2026_
 - Microsoft's 1.28.3, plus our fix for the UWP access violation where events can fire on a finalised `BaseControl` ([#954](https://github.com/microsoft/Win2D/issues/954)). Microsoft's 1.28.3 still crashes on it.
