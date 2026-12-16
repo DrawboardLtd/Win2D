@@ -145,6 +145,7 @@ CanvasControl::CanvasControl(
     : BaseControlWithDrawHandler(adapter, true)
     , ImageControlMixIn(As<IUserControl>(GetComposableBase()).Get(), adapter.get())
     , m_needToHookCompositionRendering(false)
+    , m_renderingEventSequence(0)
 {
 }
 
@@ -175,16 +176,34 @@ IFACEMETHODIMP CanvasControl::Invalidate()
 }
 
 
-HRESULT CanvasControl::OnCompositionRendering(IInspectable*, IInspectable*)
+HRESULT CanvasControl::OnCompositionRendering(uint64_t registrationSequence)
 {
     return ExceptionBoundary(
         [&]
         {
-            if (!IsLoaded())
+            auto lock = Lock(m_renderingEventMutex);
+
+            //
+            // XAML can deliver a Rendering callback after its registration
+            // has been released, for example when it was already raising the
+            // event.  Such a callback must not release a newer registration,
+            // so only the registration that is still active may act.
+            //
+            if (!m_renderingEventRegistration || registrationSequence != m_renderingEventSequence)
                 return;
 
-            auto lock = Lock(m_renderingEventMutex);
             m_renderingEventRegistration.Release();
+
+            if (!IsLoaded())
+            {
+                //
+                // Don't stay hooked to the Rendering event while unloaded.
+                // Loaded requests a new frame.
+                //
+                m_needToHookCompositionRendering = true;
+                return;
+            }
+
             lock.unlock();
 
             if (!IsVisible())
@@ -384,9 +403,49 @@ void CanvasControl::HookCompositionRenderingIfNecessary(Lock const& renderingEve
     if (!m_needToHookCompositionRendering)
         return;
 
-    m_renderingEventRegistration = GetAdapter()->AddCompositionRenderingCallback(
-        this,
-        &CanvasControl::OnCompositionRendering);
+    //
+    // Never hook the Rendering event for an unloaded control.  Changed()
+    // checks IsLoaded() on the calling thread, but a change from another
+    // thread arrives here later, when the control may have unloaded.  A hook
+    // armed on an unloaded control is not released by Unloaded, so it can
+    // outlive the control.  Loaded requests a new frame.
+    //
+    if (!IsLoaded())
+        return;
+
+    //
+    // The Rendering event holds the delegate, and XAML can invoke it after
+    // the registration is released.  The delegate therefore holds only a weak
+    // reference to this control, so it never calls a destroyed control
+    // (Win2D issue #830).  Each registration has its own sequence number, so
+    // a late callback from an earlier registration is ignored.
+    //
+    auto registrationSequence = ++m_renderingEventSequence;
+    WeakRef weakSelf = AsWeak(this);
+
+    auto callback = Callback<IEventHandler<IInspectable*>>(
+        [weakSelf, registrationSequence](IInspectable*, IInspectable*) mutable -> HRESULT
+        {
+            ComPtr<ICanvasControl> strongSelf;
+            HRESULT hr = ExceptionBoundary(
+                [&]
+                {
+                    strongSelf = LockWeakRef<ICanvasControl>(weakSelf);
+                });
+
+            if (FAILED(hr))
+                return hr;
+
+            auto self = static_cast<CanvasControl*>(strongSelf.Get());
+
+            if (!self)
+                return S_OK;
+
+            return self->OnCompositionRendering(registrationSequence);
+        });
+    CheckMakeResult(callback);
+
+    m_renderingEventRegistration = GetAdapter()->AddCompositionRenderingCallback(callback.Get());
 
     m_needToHookCompositionRendering = false;
 }

@@ -99,6 +99,7 @@ namespace ABI { namespace Microsoft { namespace Graphics { namespace Canvas { na
         std::mutex m_renderingEventMutex;
         RegisteredEvent m_renderingEventRegistration; // protected by m_renderingEventMutex
         bool m_needToHookCompositionRendering;        // protected by m_renderingEventMutex
+        uint64_t m_renderingEventSequence;            // protected by m_renderingEventMutex
 
     public:
         CanvasControl(std::shared_ptr<ICanvasControlAdapter> adapter);
@@ -138,7 +139,7 @@ namespace ABI { namespace Microsoft { namespace Graphics { namespace Canvas { na
         void RegisterEventHandlers();
         void UnregisterEventHandlers();
 
-        HRESULT OnCompositionRendering(IInspectable* sender, IInspectable* args);
+        HRESULT OnCompositionRendering(uint64_t registrationSequence);
         void DrawControl();
     };
 
